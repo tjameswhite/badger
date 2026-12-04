@@ -86,18 +86,55 @@ def remote(mp, port, *args):
     return subprocess.run(mp + ["connect", safe_port(port)] + list(args), capture_output=True, text=True)
 
 
-def convert(data, path_out):
+def gyro_bias(rows):
+    """Estimate the gyro offset from the first second (the car is at the line)."""
+    first = [r[4:7] for r in rows if r[0] <= 1000 and r[4] is not None]
+    if not first:
+        return None
+    return tuple(sum(g[i] for g in first) / len(first) for i in range(3))
+
+
+def check_direction(cal, rows):
+    """For runs with gyro data: "ok", "flipped" or None (not enough cornering)."""
+    if cal.gyro_bias is None:
+        return None
+    check = vehicle.DirectionCheck()
+    smooth = vehicle.Smoother()
+    prev = 0
+    for r in rows:
+        lat, _ = smooth.add(cal.car_g(vehicle.to_g(r[1:4])), r[0] - prev)
+        if check.add(lat, cal.yaw_dps(r[4:7]), r[0] - prev) == "flipped":
+            return "flipped"
+        prev = r[0]
+    return check.verdict
+
+
+def convert(data, path_out, flip=False):
+    """Write a CSV. Returns (samples, note). Runs with gyro data are checked
+    and corrected if forward was learned backwards; `flip` forces a reversal."""
     up, fwd, _start, rows = runlog.decode(data)
     cal = vehicle.Calibration.from_list(list(up) + list(fwd))
+    has_gyro = bool(rows) and rows[0][4] is not None
+    if has_gyro:
+        cal.gyro_bias = gyro_bias(rows)
+    note = ""
+    if flip:
+        cal = cal.flipped()
+        note = "forward reversed (--flip)"
+    elif has_gyro and check_direction(cal, rows) == "flipped":
+        cal = cal.flipped()
+        note = "forward was backwards; corrected using the gyro"
     with open(path_out, "w", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(["t_s", "lat_g", "long_g", "ax_g", "ay_g", "az_g"])
-        for t, ax, ay, az in rows:
-            a = vehicle.to_g((ax, ay, az))
+        writer.writerow(["t_s", "lat_g", "long_g", "yaw_dps", "ax_g", "ay_g", "az_g"])
+        for r in rows:
+            a = vehicle.to_g(r[1:4])
             lat, lon = cal.car_g(a)
-            writer.writerow(["%.3f" % (t / 1000), "%.4f" % lat, "%.4f" % lon,
+            yaw = cal.yaw_dps(r[4:7]) if has_gyro else None
+            writer.writerow(["%.3f" % (r[0] / 1000), "%.4f" % lat, "%.4f" % lon,
+                             "" if yaw is None else "%.2f" % yaw,
                              "%.4f" % a[0], "%.4f" % a[1], "%.4f" % a[2]])
-    return len(rows)
+    return len(rows), note
 
 
 def main():
@@ -106,14 +143,16 @@ def main():
     parser.add_argument("--delete", action="store_true", help="delete runs from the badge after copying")
     parser.add_argument("--port", help="serial port (default: auto-detect)")
     parser.add_argument("--convert", metavar="FILE", help="convert a local .axr file instead of using the badge")
+    parser.add_argument("--flip", action="store_true",
+                        help="reverse forward (swaps braking/accel and left/right) for older runs recorded backwards")
     args = parser.parse_args()
 
     if args.convert:
         source = safe_input_file(args.convert)
         out = source[:-len(runlog.KEPT)] + ".csv"
         with open(source, "rb") as f:
-            n = convert(f.read(), out)
-        print("%s: %d samples -> %s" % (source, n, out))
+            n, note = convert(f.read(), out, args.flip)
+        print("%s: %d samples -> %s%s" % (source, n, out, " (%s)" % note if note else ""))
         return
 
     out_dir = safe_out_dir(args.out)
@@ -148,10 +187,10 @@ def main():
                 data = f.read()
             shutil.copy(local, os.path.join(out_dir, name))
             csv_path = os.path.join(out_dir, name[:-len(runlog.KEPT)] + ".csv")
-            n = convert(data, csv_path)
+            n, note = convert(data, csv_path, args.flip)
             info = summaries.get(str(runlog.run_number(name)), {})
             peak = " max %.2f g" % info["t"] if "t" in info else ""
-            print("  %s: %d samples%s -> %s" % (name, n, peak, csv_path))
+            print("  %s: %d samples%s -> %s%s" % (name, n, peak, csv_path, " (%s)" % note if note else ""))
             copied.append(name)
 
     if args.delete and copied:

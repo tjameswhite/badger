@@ -192,22 +192,134 @@ class StillTrackerTests(unittest.TestCase):
 
 
 class LogFormatTests(unittest.TestCase):
-    def test_decode(self):
-        cal = [0, 0, 1, 1, 0, 0]
-        data = struct.pack(runlog.HEADER, runlog.MAGIC, runlog.VERSION, *(cal + [1234]))
-        samples = [(11, 100, -200, 16384), (12, -32768, 32767, 0)]
-        for s in samples:
+    def header(self, cal=(0, 0, 1, 1, 0, 0), version=runlog.VERSION):
+        return struct.pack(runlog.HEADER, runlog.MAGIC, version, *(list(cal) + [1234]))
+
+    def test_decode_v2_with_gyro(self):
+        data = self.header()
+        for s in [(11, 100, -200, 16384, 185, -646, -248), (12, -32768, 32767, 0, 1, 2, 3)]:
             data += struct.pack(runlog.RECORD, *s)
         up, fwd, start, rows = runlog.decode(data)
-        self.assertEqual(tuple(up), (0, 0, 1))
-        self.assertEqual(tuple(fwd), (1, 0, 0))
-        self.assertEqual(start, 1234)
-        self.assertEqual(rows, [(11, 100, -200, 16384), (23, -32768, 32767, 0)])
-        self.assertEqual(runlog.RECORD_SIZE, 8)
+        self.assertEqual((tuple(up), tuple(fwd), start), ((0, 0, 1), (1, 0, 0), 1234))
+        self.assertEqual(rows, [(11, 100, -200, 16384, 185, -646, -248), (23, -32768, 32767, 0, 1, 2, 3)])
+        self.assertEqual(runlog.RECORD_SIZE, 14)
+
+    def test_decode_v1_still_works(self):
+        data = self.header(version=1)
+        for s in [(11, 100, -200, 16384), (12, -32768, 32767, 0)]:
+            data += struct.pack(runlog.RECORD_V1, *s)
+        _, _, _, rows = runlog.decode(data)
+        self.assertEqual(rows, [(11, 100, -200, 16384, None, None, None), (23, -32768, 32767, 0, None, None, None)])
 
     def test_decode_rejects_other_files(self):
         with self.assertRaises(ValueError):
             runlog.decode(b"nope" + bytes(40))
+
+    def test_writer_set_axes_rewrites_header(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            saved = (runlog.STATE_DIR, runlog.RUN_DIR, runlog.INDEX)
+            runlog.STATE_DIR, runlog.RUN_DIR = tmp, tmp + "/autox"
+            runlog.INDEX = runlog.RUN_DIR + "/index.json"
+            try:
+                w = runlog.RunWriter()
+                n = w.start([0, 1, 0, 0, 0, -1], 99)
+                for i in range(300):   # crosses a buffer flush
+                    w.add(23, (i, 16384, -i, 185, -646, -248))
+                self.assertTrue(w.set_axes([0, 1, 0, 0, 0, 1]))
+                w.stop({"t": 1.0})
+                with open(runlog.run_path(n), "rb") as f:
+                    up, fwd, start, rows = runlog.decode(f.read())
+                self.assertEqual((tuple(fwd), start, len(rows)), ((0, 0, 1), 99, 300))
+                self.assertEqual(rows[5][1:], (5, 16384, -5, 185, -646, -248))
+            finally:
+                runlog.STATE_DIR, runlog.RUN_DIR, runlog.INDEX = saved
+
+
+# Sensor layout measured on the badge (desk test, 2026-12-04): screen-up flat
+# reads -z, standing up (pads at the bottom) reads -y, right edge up reads +x.
+SENSOR_RIGHT, SENSOR_TOP, SENSOR_OUT = (1, 0, 0), (0, -1, 0), (0, 0, -1)
+BIAS = (185.0, -646.0, -248.0)
+
+
+def window_mount_reading(forward_g, left_g, yaw_dps):
+    """Badge on a window mount: screen facing the driver, pads at the bottom.
+    Forward is into the screen, up is the top of the badge."""
+    up, fwd = SENSOR_TOP, vehicle.scale(SENSOR_OUT, -1)
+    left = vehicle.cross(up, fwd)
+    a = tuple((fwd[i] * forward_g + left[i] * left_g + up[i]) * vehicle.IMU_GRAVITY for i in range(3))
+    g = tuple(BIAS[i] + up[i] * yaw_dps * vehicle.GYRO_COUNTS_PER_DPS for i in range(3))
+    return a + g
+
+
+class DirectionTests(unittest.TestCase):
+    def test_measured_axes_are_right_handed(self):
+        self.assertEqual(vehicle.cross(SENSOR_RIGHT, SENSOR_TOP), SENSOR_OUT)
+
+    def test_yaw_positive_turning_left(self):
+        cal = vehicle.Calibration(SENSOR_TOP, vehicle.scale(SENSOR_OUT, -1), BIAS)
+        r = window_mount_reading(0, 0.8, 30)
+        lat, lon = cal.car_g(vehicle.to_g(r[:3]))
+        self.assertAlmostEqual(lat, 0.8, places=3)
+        self.assertAlmostEqual(cal.yaw_dps(r[3:]), 30, places=3)
+
+    def drive(self, cal, check):
+        """Alternate left and right turns; returns the first verdict."""
+        for k in range(40):
+            left = 1 if k % 2 == 0 else -1
+            for _ in range(20):
+                r = window_mount_reading(0.1, 0.9 * left, 30 * left)
+                lat, _ = cal.car_g(vehicle.to_g(r[:3]))
+                if check.add(lat, cal.yaw_dps(r[3:]), 23) == "flipped":
+                    return "flipped"
+        return check.verdict
+
+    def test_correct_calibration_is_confirmed(self):
+        cal = vehicle.Calibration(SENSOR_TOP, vehicle.scale(SENSOR_OUT, -1), BIAS)
+        self.assertEqual(self.drive(cal, vehicle.DirectionCheck()), "ok")
+
+    def test_backwards_calibration_is_caught_and_flip_fixes_it(self):
+        # what run 4 had: forward pointing out of the screen, toward the driver
+        backwards = vehicle.Calibration(SENSOR_TOP, SENSOR_OUT, BIAS)
+        r = window_mount_reading(-1.0, 0, 0)   # hard braking
+        self.assertGreater(backwards.car_g(vehicle.to_g(r[:3]))[1], 0.9)   # reads as acceleration
+        self.assertEqual(self.drive(backwards, vehicle.DirectionCheck()), "flipped")
+        fixed = backwards.flipped()
+        self.assertAlmostEqual(fixed.car_g(vehicle.to_g(r[:3]))[1], -1.0, places=3)
+        self.assertEqual(self.drive(fixed, vehicle.DirectionCheck()), "ok")
+
+    def test_no_verdict_without_gyro_bias_or_cornering(self):
+        check = vehicle.DirectionCheck()
+        self.assertIsNone(check.add(0.9, None, 5000))
+        self.assertIsNone(check.add(0.1, 30, 5000))
+        self.assertIsNone(check.verdict)
+
+    def test_peaks_flip(self):
+        p = vehicle.Peaks()
+        p.add(1.19, 0); p.add(-1.12, 0); p.add(0, 1.07); p.add(0, -0.82)
+        p.flip()
+        self.assertEqual((p.left, p.right, p.brake, p.accel), (1.12, 1.19, 1.07, 0.82))
+
+    def test_export_corrects_backwards_run(self):
+        import tempfile
+        sys.path.insert(0, HERE)
+        import export
+        backwards = list(SENSOR_TOP) + list(SENSOR_OUT)
+        data = struct.pack(runlog.HEADER, runlog.MAGIC, 2, *(backwards + [0]))
+        for _ in range(50):   # one still second at the line for the gyro bias
+            data += struct.pack(runlog.RECORD, 23, *[int(v) for v in window_mount_reading(0, 0, 0)])
+        for k in range(20):
+            left = 1 if k % 2 == 0 else -1
+            for _ in range(40):
+                data += struct.pack(runlog.RECORD, 23, *[int(v) for v in window_mount_reading(-0.5, 0.9 * left, 30 * left)])
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "run.csv")
+            n, note = export.convert(data, out)
+            self.assertIn("corrected", note)
+            import csv as csvmod
+            with open(out) as f:
+                rows = list(csvmod.DictReader(f))
+            self.assertLess(float(rows[-1]["long_g"]), -0.4)   # braking reads as braking
 
 
 class ExportSafetyTests(unittest.TestCase):

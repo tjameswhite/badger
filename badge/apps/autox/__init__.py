@@ -89,6 +89,9 @@ app = {
     "level_state": None,   # None (not checked yet), "ok", "tilted" or "moved"
     "tilt": 0.0,
     "cal_dirty": False,    # re-levelled calibration not yet saved
+    "dircheck": vehicle.DirectionCheck(),
+    "axes_fixed": False,   # forward was reversed during the current recording
+    "note_until": 0,       # show "DIRECTION FIXED" until this tick
 }
 if app["cal"] is None:
     app["mode"] = CAL_LEVEL
@@ -128,8 +131,25 @@ def finish_calibration(cal):
     app["cal"] = cal
     saved["cal"] = cal.to_list()
     State.save("autox", saved)
+    app["dircheck"].reset()
     reset_live()
     app["mode"] = READY
+
+
+def flip_direction(mode):
+    """Cornering showed forward is backwards: reverse it everywhere, now."""
+    app["cal"] = app["cal"].flipped()
+    saved["cal"] = app["cal"].to_list()
+    State.save("autox", saved)
+    app["cal_dirty"] = False
+    app["peaks"].flip()
+    sm = app["smooth"]
+    if sm.value is not None:
+        sm.value = (-sm.value[0], -sm.value[1])
+    app["trail"] = []
+    if mode == RECORDING:
+        app["axes_fixed"] = True
+    app["note_until"] = badge.ticks + 6000
 
 
 def reset_live():
@@ -158,6 +178,10 @@ def stop_run():
         "l": round(p.left, 2), "r": round(p.right, 2),
         "b": round(p.brake, 2), "a": round(p.accel, 2), "t": round(p.total, 2),
     }
+    if app["axes_fixed"]:
+        app["writer"].set_axes(app["cal"].axes())
+        summary["fixed"] = 1
+        app["axes_fixed"] = False
     app["run"] = app["writer"].stop(summary)
     app["mode"] = SUMMARY
 
@@ -278,6 +302,10 @@ def draw_live(value):
 def draw_level_status(y):
     state = app["level_state"]
     screen.font = SMALL
+    if badge.ticks < app["note_until"]:
+        screen.pen = BALL
+        screen.text("DIRECTION FIXED", PANEL_X, y)
+        return
     if state == "moved":
         screen.pen = REC
         text = "MOVED: PRESS MENU"
@@ -331,8 +359,8 @@ def draw_cal_fwd():
     y = draw_lines([
         ("CALIBRATE 2/2", VALUE, BIG),
         ("", LABEL, SMALL),
-        ("Drive forward gently", LABEL, MED),
-        ("in a straight line.", LABEL, MED),
+        ("Pull away from a stop and", LABEL, MED),
+        ("keep accelerating, no braking.", LABEL, MED),
         ("", LABEL, SMALL),
         ("BACK to start over", LABEL, SMALL),
     ])
@@ -453,6 +481,9 @@ def update():
     if app["still"].add(a, g, dt):
         check_level(mode)
     value = app["smooth"].add(app["cal"].car_g(a), dt)
+    if app["dircheck"].add(value[0], app["cal"].yaw_dps(g), dt) == "flipped":
+        flip_direction(mode)
+        value = app["smooth"].value
     app["peaks"].add(*value)
     trail = app["trail"]
     trail.append(to_screen(*value))

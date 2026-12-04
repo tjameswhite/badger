@@ -7,7 +7,8 @@ IMU_GRAVITY = 16384.0  # raw counts per 1 g (+/-2 g range)
 
 LEVEL_MS = 1000         # time to hold still while measuring gravity
 LEVEL_MAX_SPREAD = 0.04  # g; more wobble than this means "keep still"
-FWD_MIN_G = 0.12        # horizontal accel needed to count as "driving forward"
+FWD_MIN_G = 0.06        # horizontal accel needed to count as "driving forward"
+                        # (low, so a gentle pull-away counts before any braking)
 FWD_MS = 750            # time of forward accel needed to lock in direction
 
 # Gyro: CTRL2_G = 0x40 on the badge (read from the LSM6DS3TR-C), i.e. +/-245 dps,
@@ -25,6 +26,16 @@ STILL_MAX_GYRO_SPREAD = 1.0  # dps between blocks, used when the bias is unknown
 STILL_GRAVITY_TOL = 0.03   # g; |a| must be close to 1 g
 RELEVEL_MAX_DEG = 30.0     # beyond this the badge was remounted: recalibrate instead
 TILT_WARN_DEG = 5.0        # warn during a run if the badge has tipped this much
+
+# Direction self-check: in a turn the car accelerates toward the inside of the
+# turn and rotates the same way (left turn: lat > 0 and yaw > 0, anticlockwise
+# seen from above). If they keep disagreeing, `fwd` was learned backwards
+# (e.g. calibration caught braking instead of acceleration). Verified on the
+# badge: sensor axes are right-handed and yaw is positive turning left.
+DIR_MIN_LAT = 0.25         # g of cornering needed for a sample to count
+DIR_MIN_YAW = 6.0          # dps of rotation needed for a sample to count
+DIR_DECIDE_MS = 2000       # this much cornering on one side before deciding
+DIR_RATIO = 4              # ... and outweighing the other side this many times
 
 
 def to_g(raw):
@@ -84,6 +95,16 @@ class Calibration:
         long > 0 = accelerating, long < 0 = braking."""
         lin = sub(a, self.up)
         return dot(lin, self.left), dot(lin, self.fwd)
+
+    def flipped(self):
+        """Same calibration with forward reversed (also swaps left/right)."""
+        return Calibration(self.up, scale(self.fwd, -1.0), self.gyro_bias)
+
+    def yaw_dps(self, g):
+        """Rotation about `up` in dps (+ = turning left), or None without a bias."""
+        if self.gyro_bias is None:
+            return None
+        return dot(sub(g, self.gyro_bias), self.up) / GYRO_COUNTS_PER_DPS
 
     def axes(self):
         """up + fwd as 6 floats (the run log header format)."""
@@ -330,6 +351,35 @@ class Smoother:
         return self.value
 
 
+class DirectionCheck:
+    """Compares the sign of lateral g with the yaw rate while cornering."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.agree = 0
+        self.disagree = 0
+        self.verdict = None   # None, "ok" or "flipped"
+
+    def add(self, lat, yaw, dt_ms):
+        """Returns "flipped" once when forward is clearly backwards."""
+        if self.verdict is not None or yaw is None:
+            return None
+        if abs(lat) < DIR_MIN_LAT or abs(yaw) < DIR_MIN_YAW:
+            return None
+        if (lat > 0) == (yaw > 0):
+            self.agree += dt_ms
+        else:
+            self.disagree += dt_ms
+        if self.disagree >= DIR_DECIDE_MS and self.disagree >= DIR_RATIO * self.agree:
+            self.verdict = "flipped"
+            return "flipped"
+        if self.agree >= DIR_DECIDE_MS and self.agree >= DIR_RATIO * self.disagree:
+            self.verdict = "ok"
+        return None
+
+
 class Peaks:
     def __init__(self):
         self.reset()
@@ -340,6 +390,11 @@ class Peaks:
         self.brake = 0.0
         self.accel = 0.0
         self.total = 0.0
+
+    def flip(self):
+        """Peaks as they would have been with forward reversed."""
+        self.left, self.right = self.right, self.left
+        self.brake, self.accel = self.accel, self.brake
 
     def add(self, lat, lon):
         self.left = max(self.left, lat)
