@@ -18,7 +18,6 @@ import time
 import ntptime
 from daylightsaving import DaylightSavingPolicy, DaylightSaving
 from usermessage import user_message, center_text, stretch_text
-from machine import RTC
 import math
 
 
@@ -146,9 +145,24 @@ regions = {
 }
 
 
+def make_daylight_saving(region, timezone):
+    timezone_minutes = timezone * 60
+
+    hemisphere, week_in, month_in, weekday_in, hour_in, week_out, month_out, weekday_out, hour_out, mins_difference = regions[region]
+
+    dstp = DaylightSavingPolicy(hemisphere, week_in, month_in, weekday_in, hour_in, timezone_minutes + mins_difference)
+    stdp = DaylightSavingPolicy(hemisphere, week_out, month_out, weekday_out, hour_out, timezone_minutes)
+
+    return DaylightSaving(dstp, stdp)
+
+
+daylight_saving = make_daylight_saving(REGION, TIMEZONE)
+
+
 def update_time(region, timezone):
-    # Set the time with ntptime and pass it to the daylight saving calculator.
-    # Pass the result to the unit's RTC.
+    # Set the badge's clock to UTC from NTP. The clock stays in UTC, as the
+    # System app expects; the time zone and daylight saving are applied only
+    # when the time is displayed.
 
     # handle time out during ntp comms
     try:
@@ -157,28 +171,19 @@ def update_time(region, timezone):
     except OSError:
         return False
 
-    timezone_minutes = timezone * 60
-
-    hemisphere, week_in, month_in, weekday_in, hour_in, week_out, month_out, weekday_out, hour_out, mins_difference = regions[region]
-
-    dstp = DaylightSavingPolicy(hemisphere, week_in, month_in, weekday_in, hour_in, timezone_minutes + mins_difference)
-    stdp = DaylightSavingPolicy(hemisphere, week_out, month_out, weekday_out, hour_out, timezone_minutes)
-
-    dst = DaylightSaving(dstp, stdp)
-    t = time.mktime(time.gmtime())
-    tm = time.gmtime(dst.localtime(t))
-    RTC().datetime((tm[0], tm[1], tm[2], tm[6] + 1, tm[3], tm[4], tm[5], 0))
-    year, month, day, dow, hour, minute, second, dow = RTC().datetime()
-    rtc.datetime((year, month, day, hour, minute, second, dow))
-
     return True
+
+
+def local_time():
+    # (year, month, day, hour, minute, second, weekday, yearday) in local time.
+    return time.gmtime(daylight_saving.localtime(time.time()))
 
 
 def display_time():
     # Chooses which clock face to show based on the clock_style global.
     global clock_dots, numerals, background, foreground
 
-    currenttime = rtc.datetime()
+    currenttime = local_time()
 
     if state["clock_style"] == DisplayType.textclock:
         draw_text_clock(currenttime)
