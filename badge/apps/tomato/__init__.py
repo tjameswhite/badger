@@ -44,7 +44,8 @@ def center_text(text, y):
 class Tomato(object):
     def __init__(self):
 
-        self.background = brush.pattern(color.rgb(200, 50, 50, 170), color.rgb(200, 50, 50), 4)
+        self.task_background = brush.pattern(color.rgb(200, 50, 50, 170), color.rgb(200, 50, 50), 4)
+        self.break_background = brush.pattern(color.rgb(60, 60, 150, 170), color.rgb(60, 60, 150), 4)
         self.foreground = color.rgb(255, 255, 255, 100)  # Slightly lighter for foreground elements.
 
         # Time constants.
@@ -53,18 +54,20 @@ class Tomato(object):
         self.SHORT = 10 * 60
         self.LONG = 30 * 60
 
+        # Number of tasks in one cycle. A long break follows the last task of each cycle.
+        self.TASKS_PER_CYCLE = 4
+
         # How long the completion alert should be played (seconds)
         self.alert_duration = 5
         self.alert_start_time = 0
         self.last_toggle = 0
 
-        self.is_break_time = False
         self.start_time = 0
         self.tasks_complete = 0
         self.running = False
         self.paused = False
         self.time_elapsed = 0
-        self.current_timer = self.TASK
+        self.set_period(False)
 
         self.btn_pos = ((CX - 30), screen.height - 30)
 
@@ -110,33 +113,48 @@ class Tomato(object):
         screen.font = large_font
         center_text(text, 22)
 
+    def is_long_break(self):
+        return self.tasks_complete > 0 and self.tasks_complete % self.TASKS_PER_CYCLE == 0
+
+    # Get the next period ready: its length, its colour and a full timer.
+    def set_period(self, is_break):
+        self.is_break_time = is_break
+        if is_break:
+            self.current_timer = self.LONG if self.is_long_break() else self.SHORT
+            self.background = self.break_background
+        else:
+            self.current_timer = self.TASK
+            self.background = self.task_background
+        self.running = False
+        self.paused = False
+        self.start_time = 0
+        self.time_elapsed = 0
+
+    # SELECT: start, pause or resume the current period.
     def run(self):
 
         self.alert_start_time = 0
 
-        if self.is_break_time:
-            self.background = brush.pattern(color.rgb(60, 60, 150, 170), color.rgb(60, 60, 150), 4)
-            if self.tasks_complete < 4:
-                self.current_timer = self.SHORT
-            else:
-                self.current_timer = self.LONG
-        else:
-            self.current_timer = self.TASK
-            self.background = brush.pattern(color.rgb(200, 50, 50, 170), color.rgb(200, 50, 50), 4)
-
         if not self.running:
-            self.reset()
             self.running = True
             self.start_time = time.time()
-        elif self.running and not self.paused:
+        elif not self.paused:
             self.paused = True
-        elif self.running and self.paused:
+        else:
             self.paused = False
             self.start_time = time.time() - self.time_elapsed
 
+    # BACK: the first press stops the current period and puts its full time back.
+    # A press when the period has not started goes back to the first task of the cycle.
     def reset(self):
-        self.start_time = 0
-        self.time_elapsed = 0
+
+        self.alert_start_time = 0
+
+        if self.running or self.time_elapsed > 0:
+            self.set_period(self.is_break_time)
+        else:
+            self.tasks_complete = 0
+            self.set_period(False)
 
     def case_lights_off(self):
         badge.caselights(0)
@@ -162,14 +180,15 @@ class Tomato(object):
             self.time_elapsed = time.time() - self.start_time
 
             if self.time_elapsed >= self.current_timer:
-                self.running = False
                 self.alert_start_time = time.time()
-                if not self.is_break_time:
-                    if self.tasks_complete < 4:
-                        self.tasks_complete += 1
-                    else:
+                if self.is_break_time:
+                    # A new cycle starts after the long break.
+                    if self.is_long_break():
                         self.tasks_complete = 0
-                self.is_break_time = not self.is_break_time
+                    self.set_period(False)
+                else:
+                    self.tasks_complete += 1
+                    self.set_period(True)
         else:
             # restore the backlight to full brightness
             display.backlight(1.0)
@@ -195,6 +214,8 @@ def update():
 
     if badge.pressed(BUTTON_SELECT):
         timer.run()
+    elif badge.pressed(BUTTON_BACK):
+        timer.reset()
     timer.draw()
     timer.update()
 
